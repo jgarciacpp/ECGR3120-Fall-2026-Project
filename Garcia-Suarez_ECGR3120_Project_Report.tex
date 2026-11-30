@@ -1,0 +1,453 @@
+\documentclass[journal]{IEEEtran}
+
+% --- REQUIRED PACKAGES ---
+\usepackage{amsmath, amsfonts, amssymb}
+\usepackage{graphicx}
+\graphicspath{{./figures/}}
+\usepackage{siunitx}
+\usepackage{cite}
+\usepackage{booktabs}
+
+% Strict IEEE subfig configuration
+\ifCLASSOPTIONcompsoc
+  \usepackage[caption=false,font=normalsize,labelfont=sf,textfont=sf]{subfig}
+\else
+  \usepackage[caption=false,font=footnotesize]{subfig}
+\fi
+
+\begin{document}
+
+\title{Magnetically Steered Cardiac Ablation: End-to-End Simulation of a Remote-Navigation Catheter System}
+
+\author{Juan~Garcia-Suarez%
+\thanks{J. Garcia-Suarez is with the Department of Electrical and Computer Engineering, University of North Carolina at Charlotte, Charlotte, NC, USA. Submitted for ECGR 3120: Electromagnetic Fields and Waves, Fall 2026.}}
+
+\maketitle
+
+\begin{abstract}
+This report presents an end-to-end numerical simulation and engineering trade study of a magnetically steered cardiac catheter ablation system for treating atrial fibrillation. The physical chain is decomposed into four coupled electromagnetic stages implemented in Python: (1) magnetostatic field synthesis of a coaxial Helmholtz navigation coil pair via vectorized Biot--Savart integration, (2) magnetic force and torque evaluation on a permanent-magnet catheter tip modeled as an equivalent bound-current loop balanced against shaft elasticity, (3) electrical, thermal, and structural coil budgeting, and (4) axisymmetric finite-volume conduction electrostatics solving $\nabla\cdot(\sigma\nabla V)=0$ across a blood--myocardium interface. Each numerical solver is verified against closed-form analytical solutions from electromagnetic theory prior to system integration. Computed results show that the baseline $79.642\text{ mT}$ Helmholtz field achieves $0.0469\%$ on-axis uniformity over $\pm 50\text{ mm}$ at a computed cost of $1.451\text{ kW}$ per coil and $690.3\text{ N}$ of attractive mounting load, yet limits steering to $29.9^\circ$ on a $60^\circ$ command. Chaining all four stages demonstrates that maintaining a worst-case iso-power lesion volume above $325\text{ mm}^3$ out to a $75^\circ$ commanded tip angle requires increasing the coil field to $160\text{ mT}$, yielding a computed worst-case lesion of $343.1 \pm 13.4\text{ mm}^3$ (carrying the $\pm 3.91\%$ baseline-grid discretization error bar) at a cost of $5.86\text{ kW}$ per coil ($11.72\text{ kW}$ total) and $2789\text{ N}$ of inter-coil attraction, mandating active liquid cooling.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Atrial fibrillation, Biot--Savart law, cardiac catheter ablation, conduction electrostatics, finite-volume method, Helmholtz coils, remote magnetic navigation.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Atrial fibrillation is the most prevalent sustained cardiac arrhythmia and is routinely treated via radio-frequency (RF) catheter ablation~\cite{handout}. During the procedure, an electrophysiologist threads a flexible catheter through the venous vasculature into the cardiac chamber, seats its metallic tip electrode against the endocardial wall, and delivers RF current near $500\text{ kHz}$ to resistively heat localized myocardial tissue until it loses electrical excitability~\cite{handout}. Forming a continuous ring of non-conducting lesions electrically isolates the aberrant trigger sites.
+
+Two tightly coupled electromagnetic challenges determine clinical success. The first is \emph{aiming}: manually pushing and torquing a long catheter shaft from outside the body yields poor angular precision inside a beating chamber. Remote magnetic navigation systems address this by surrounding the patient with external electromagnets that apply a steerable magnetic flux density $\mathbf{B}$ to a miniature permanent magnet embedded in the catheter tip, turning it via magnetic torque $\mathbf{T} = \mathbf{m}\times\mathbf{B}$~\cite{handout,ulaby}. The second challenge is \emph{dose}: whole blood conducts better than myocardium ($\sigma_{\text{blood}} > \sigma_{\text{myo}}$), so an electrode that seats poorly against the wall shunts the majority of its RF power into the blood pool rather than heart muscle, producing a shallow, incomplete lesion that frequently forces repeat procedures~\cite{handout}.
+
+These two problems span the core magnetostatic and electrostatic principles of ECGR 3120. Aiming requires Biot--Savart field evaluation, Lorentz force and torque integration, and coil power/force budgeting; dose requires solving Laplace's equation in piecewise-homogeneous conducting media with interface boundary conditions and Joule heating~\cite{ulaby}. The engineering question answered in this report is quantitative: given a Helmholtz navigation coil architecture, what applied magnetic field is required to seat the catheter reliably across steep target angles to produce a lesion of useful volume, and what does that field cost in electrical power (kilowatts), thermal management, and structural mounting load (newtons)? Throughout this report, every numerical result is explicitly identified as computed by the numerical solver, evaluated from a closed-form analytical expression, or taken from the literature and baseline project specification. No physical benchtop measurements were performed.
+
+\section{System Geometry and Baseline Parameters}
+The simulated catheter navigation and ablation chain links coil current to navigation field, magnetic steering torque, wall seating depth, tissue current density, and resulting iso-power lesion volume. To allow rigorous closed-form validation at every stage, the geometry is idealized into canonical electromagnetic structures. Two coaxial circular coils of radius $a = 350\text{ mm}$ are placed at Helmholtz spacing ($d = a = 350\text{ mm}$, centered at $z = \pm 175\text{ mm}$) around a $\pm 50\text{ mm}$ cubic working volume centered at the origin. The catheter tip houses a cylindrical sintered N42 NdFeB permanent magnet of radius $1.0\text{ mm}$ and length $4.0\text{ mm}$ with literature remanence $B_r = 1.30\text{ T}$, mounted on a flexible shaft characterized by an elastic torsional stiffness $k = 1.00\text{ mN}\cdot\text{m/rad}$. The ablation electrode is modeled as a conducting sphere of radius $a_e = 2.0\text{ mm}$ straddling the planar blood--myocardium interface at $z = 0$ inside a grounded cylindrical domain of radius $R_{\text{out}} = 40\text{ mm}$. Table~\ref{tab:parameters} summarizes all baseline design parameters and literature material constants used by the simulation~\cite{handout}.
+
+\begin{table}[htbp]
+\centering
+\caption{Baseline System Parameters and Literature Material Properties}
+\label{tab:parameters}
+\begin{tabular}{llc}
+\toprule
+\textbf{Subsystem} & \textbf{Parameter} & \textbf{Value (Source)} \\
+\midrule
+Navigation Coils & Radius ($a$) & $350\text{ mm}$ (Spec.) \\
+& Helmholtz spacing ($d$) & $350\text{ mm}$ (Spec.) \\
+& Turns per coil ($N$) & $155$ (Spec.) \\
+& Baseline per-turn current ($I$) & $200\text{ A}$ (Spec.) \\
+& Conductor area ($A$) & $162\text{ mm}^2$ (Spec.) \\
+& Copper conductivity ($\sigma_{\text{Cu}}$) & $5.8\times 10^7\text{ S/m}$ (Lit.) \\
+\midrule
+Catheter Tip & NdFeB radius / length & $1.0\text{ mm} / 4.0\text{ mm}$ (Spec.) \\
+& Remanence ($B_r$, N42) & $1.30\text{ T}$ (Lit.) \\
+& Magnetic moment ($m$) & $13.00\text{ mA}\cdot\text{m}^2$ (Comp.) \\
+& Shaft stiffness ($k$) & $1.00\text{ mN}\cdot\text{m/rad}$ (Spec.) \\
+\midrule
+Ablation Domain & Electrode radius ($a_e$) & $2.0\text{ mm}$ (Spec.) \\
+& Domain outer radius ($R_{\text{out}}$) & $40.0\text{ mm}$ (Spec.) \\
+& Insertion stroke ($s$) & $1.66\text{ mm}$ (Spec.) \\
+& Drive voltage ($V_0$) & $25.0\text{ V}$ (Spec.) \\
+& Lesion threshold ($p_{\text{th}}$) & $1.2\times 10^6\text{ W/m}^3$ (Spec.) \\
+& Myocardium ($\sigma_{\text{myo}}$) & $0.54\text{ S/m}$ (Lit.) \\
+& Whole blood ($\sigma_{\text{blood}}$) & $0.70\text{ S/m}$ (Lit.) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Milestone 1: Navigation Field}
+
+\subsection{Governing Equations and Numerical Implementation}
+The magnetic flux density $\mathbf{B}(\mathbf{r})$ produced by arbitrary current-carrying loops is governed by the Biot--Savart law (Ulaby Eq.~5.21)~\cite{ulaby}:
+\begin{equation}
+    \mathbf{B}(\mathbf{r}) = \frac{\mu_0 I}{4\pi} \oint \frac{d\mathbf{l}' \times \mathbf{R}}{|\mathbf{R}|^3}, \qquad \mathbf{R} = \mathbf{r} - \mathbf{r}'.
+    \label{eq:biot_savart}
+\end{equation}
+In \texttt{emlab/magnetostatics.py}, each circular coil of radius $a$ lying in plane $z = z_c$ is discretized into $N_{\text{seg}}$ straight chord segments with midpoints $\mathbf{r}_s$ and displacement vectors $\Delta\mathbf{l}_s$. To ensure fast execution during multi-point sweeps,~\eqref{eq:biot_savart} is vectorized using three-dimensional NumPy broadcasting over all $M$ observation points and $S$ segments simultaneously, avoiding Python loops. Because each coil contains $N = 155$ co-located turns carrying $I = 200\text{ A}$, the field source term passed to the filament model is the total ampere-turns $NI = 31{,}000\text{ A}\cdot\text{turns}$ (computed from baseline specifications). By linearity of Maxwell's equations, the navigation pair field is computed as the vector superposition of the loops at $z_a = -a/2$ and $z_b = +a/2$.
+
+For closed-form validation, the on-axis magnetic flux density of a single $N$-turn loop centered at $z_c$ is given by Ulaby Eq.~(5.34)~\cite{ulaby}:
+\begin{equation}
+    B_z(z) = \frac{\mu_0 N I a^2}{2\left[a^2 + (z - z_c)^2\right]^{3/2}}.
+    \label{eq:on_axis}
+\end{equation}
+Superposing two loops separated by $d = a$ yields the exact Helmholtz center field at $z = 0$:
+\begin{equation}
+    B_z(0) = \left(\frac{4}{5}\right)^{3/2} \frac{\mu_0 N I}{a}.
+    \label{eq:helmholtz_center}
+\end{equation}
+
+\subsection{Validation and Segment Convergence}
+All six Milestone 1 \texttt{pytest} acceptance tests passed, confirming single-loop center accuracy ($\mu_0 I / 2a$), vanishing transverse field components ($B_x = B_y = 0$) along the symmetry axis, and exact agreement with~\eqref{eq:on_axis} and~\eqref{eq:helmholtz_center}. At the origin of the baseline Helmholtz pair, the computed numerical center field is $79.642\text{ mT}$, compared with the closed-form analytical value of $79.641\text{ mT}$ from~\eqref{eq:helmholtz_center}, giving a computed relative error of $0.001\%$.
+
+Table~\ref{tab:m1_convergence} documents the computed discretization error of a single loop evaluated on-axis at $z = 100\text{ mm}$ as $N_{\text{seg}}$ is repeatedly doubled from $24$ to $768$. Each doubling of $N_{\text{seg}}$ reduces the computed relative error by a factor of $4.00$, verifying second-order $\mathcal{O}(N_{\text{seg}}^{-2})$ convergence characteristic of polygonal midpoint quadrature on a smooth circle. Because the error falls from $1.24424\%$ at $24$ segments to $0.00482\%$ at $384$ segments and $0.00121\%$ at $768$ segments, using $N_{\text{seg}} = 400$ (baseline default) to $768$ segments achieves sub-$0.005\%$ accuracy, beyond which further refinement yields diminishing practical returns relative to downstream modeling approximations.
+
+\begin{table}[htbp]
+\centering
+\caption{Milestone 1 Segment Convergence on Single-Loop Axis ($z = 100\text{ mm}$, Computed)}
+\label{tab:m1_convergence}
+\begin{tabular}{ccc}
+\toprule
+\textbf{Segments ($N_{\text{seg}}$)} & \textbf{Relative Error (\%)} & \textbf{Error Reduction Ratio} \\
+\midrule
+24  & 1.24424 & --- \\
+48  & 0.30912 & 4.03 \\
+96  & 0.07716 & 4.01 \\
+192 & 0.01928 & 4.00 \\
+384 & 0.00482 & 4.00 \\
+768 & 0.00121 & 3.98 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Field Map and Working-Volume Uniformity}
+Fig.~\ref{fig:m1_field} displays the computed $|\mathbf{B}|$ distribution in the $x$--$z$ plane alongside the on-axis comparison between the Helmholtz pair and a single coil carrying identical ampere-turns. Setting $d = a$ forces both the first and second axial derivatives of $B_z(z)$ to vanish at the origin ($\partial B_z / \partial z = \partial^2 B_z / \partial z^2 = 0$), creating a wide magnetic plateau across the patient's heart. Over the $\pm 50\text{ mm}$ axial span, the computed uniformity metric $(B_{\max} - B_{\min}) / B_{\text{mean}}$ for the Helmholtz pair is $0.0469\%$, a $63.5\times$ improvement over the computed $2.98\%$ variation of a single coil. Expanding the evaluation to a full three-dimensional $\pm 50\text{ mm}$ working cube ($7\times 7\times 7$ grid) yields a computed uniformity of $0.249\%$, confirming that the external navigation field can be treated as spatially uniform across the cardiac chamber with negligible gradient-induced pulling forces.
+
+\begin{figure*}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{m1_navigation_field.png}
+    \caption{Milestone 1 computed output. Left: magnetic flux density magnitude $|\mathbf{B}|$ in the $x$--$z$ plane for the baseline $350\text{ mm}$ Helmholtz coil pair ($NI = 31{,}000\text{ A}\cdot\text{turns}$), showing the uniform plateau over the $\pm 50\text{ mm}$ working volume. Right: computed on-axis $B_z$ profile comparing the Helmholtz pair ($0.0469\%$ flatness) against a single coil ($2.98\%$ variation).}
+    \label{fig:m1_field}
+\end{figure*}
+
+\section{Milestone 2: Steering Authority}
+
+\subsection{Equivalent Current Loop Formulation and Validation}
+A uniformly magnetized cylindrical NdFeB slug of radius $r = 1.0\text{ mm}$, length $L = 4.0\text{ mm}$, and literature remanence $B_r = 1.30\text{ T}$ possesses a magnetization $M = B_r/\mu_0$ and a computed dipole moment magnitude $m = M \pi r^2 L = 13.00\text{ mA}\cdot\text{m}^2$. Rather than invoking a dipole shortcut, \texttt{emlab/steering.py} represents the bound surface current $\mathbf{K}_b = \mathbf{M}\times\hat{\mathbf{n}}$ as an equivalent circular current loop of radius $r$ carrying $I_{\text{eq}} = M L$, rotated about the $y$-axis by the tip tilt angle $\theta$. Force and torque are computed directly from the discretized Lorentz integrals (Ulaby Eqs.~5.10 and~5.20)~\cite{ulaby}:
+\begin{equation}
+    \mathbf{F} = I_{\text{eq}} \oint d\mathbf{l} \times \mathbf{B}, \qquad
+    \mathbf{T} = \oint \mathbf{r} \times \left(I_{\text{eq}}\, d\mathbf{l} \times \mathbf{B}\right).
+    \label{eq:lorentz_ft}
+\end{equation}
+
+All six Milestone 2 \texttt{pytest} checks passed. Two physical benchmarks verify the implementation:
+\begin{enumerate}
+    \item \textbf{Zero Net Force in a Uniform Field (Ulaby Eq.~5.11):} Evaluating~\eqref{eq:lorentz_ft} on a tilted equivalent loop in a uniform field yields a computed net force magnitude of $4.798\times 10^{-16}\text{ N}$, vanishing to double-precision machine round-off as required by closed-loop integration of $\oint d\mathbf{l} = \mathbf{0}$.
+    \item \textbf{Dipole Torque Equivalence (Ulaby Eq.~5.20):} At the validation tilt angle, the computed loop-integral torque is $-0.4961\text{ mN}\cdot\text{m}$, matching the closed-form dipole product $\mathbf{m}\times\mathbf{B} = -0.4961\text{ mN}\cdot\text{m}$ to $0.01$ parts in $10^3$.
+\end{enumerate}
+
+\subsection{Torque Balance and Steering Shortfall}
+When the external field is rotated to a commanded angle $\theta_{\text{cmd}}$, the magnetic torque pulls the tip magnet toward alignment while the flexible catheter shaft opposes bending with restoring torque $k\theta$. Static equilibrium occurs where the two torques balance:
+\begin{equation}
+    k\theta = m|\mathbf{B}|\sin(\theta_{\text{cmd}} - \theta).
+    \label{eq:torque_balance}
+\end{equation}
+This transcendental equation is solved numerically via Brent's root-finding method (\texttt{scipy.optimize.brentq}) on $[0, \theta_{\text{cmd}}]$. Table~\ref{tab:m2_steering} and Fig.~\ref{fig:m2_steering} present the computed steering response across three applied field strengths ($40$, $80$, and $160\text{ mT}$).
+
+\begin{table}[htbp]
+\centering
+\caption{Milestone 2 Computed Tip Deflection Across Field Strengths ($k = 1.00\text{ mN}\cdot\text{m/rad}$, $m = 13.00\text{ mA}\cdot\text{m}^2$)}
+\label{tab:m2_steering}
+\begin{tabular}{cccc}
+\toprule
+\textbf{Applied Field} & \textbf{Cmd $30^\circ$} & \textbf{Cmd $60^\circ$} & \textbf{Cmd $75^\circ$} \\
+\midrule
+$40\text{ mT}$  & $10.1^\circ$ & $19.4^\circ$ & $23.4^\circ$ \\
+$80\text{ mT}$  & $15.2^\circ$ & $29.9^\circ$ & $36.8^\circ$ \\
+$160\text{ mT}$ & $20.2^\circ$ & $40.3^\circ$ & $50.1^\circ$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At the baseline Helmholtz field ($79.642\text{ mT}$), the maximum available magnetic torque is computed as $m|\mathbf{B}| = 1.03\text{ mN}\cdot\text{m}$, which is nearly equal to the specified shaft stiffness $k = 1.00\text{ mN}\cdot\text{m/rad}$. Consequently, when commanded to $60^\circ$, the catheter tip achieves only $29.9^\circ$ (computed)—losing half of the commanded deflection to elastic springback. At $40\text{ mT}$, a $75^\circ$ command yields only $23.4^\circ$ (a $51.6^\circ$ angular error), whereas doubling the baseline field to $160\text{ mT}$ raises the achieved angle to $40.3^\circ$ at $60^\circ$ command and $50.1^\circ$ at $75^\circ$ command (computed).
+
+\begin{figure*}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{m2_steering.png}
+    \caption{Milestone 2 computed output. Left: achieved tip deflection versus commanded angle across $40$, $80$, and $160\text{ mT}$, illustrating the growing angular undershoot caused by shaft elasticity. Right: graphical torque balance showing equilibrium at the intersection of magnetic torque $m|\mathbf{B}|\sin(\theta_{\text{cmd}}-\theta)$ and elastic restoring torque $k\theta$.}
+    \label{fig:m2_steering}
+\end{figure*}
+
+\subsection{Supporting Design Calculation for Improving Steering Authority}
+Dividing~\eqref{eq:torque_balance} by $k$ reveals that steering authority is governed entirely by a single dimensionless parameter, $\Lambda = m|\mathbf{B}|/k$:
+\begin{equation}
+    \theta = \Lambda \sin(\theta_{\text{cmd}} - \theta) \implies \Lambda = \frac{\theta}{\sin(\theta_{\text{cmd}} - \theta)}.
+    \label{eq:lambda}
+\end{equation}
+At baseline ($\Lambda \approx 1.035$), $\theta = 29.9^\circ$ for $\theta_{\text{cmd}} = 60^\circ$. Suppose a design target requires reducing the angular error by half so the tip reaches $\theta = 45^\circ$ ($0.7854\text{ rad}$) on a $60^\circ$ command ($\theta_{\text{cmd}} - \theta = 15^\circ$). Evaluating~\eqref{eq:lambda} analytically yields the required steering ratio:
+\begin{equation}
+    \Lambda_{\text{req}} = \frac{0.7854}{\sin(15^\circ)} = \frac{0.7854}{0.2588} = 3.035,
+\end{equation}
+which is $2.93\times$ the baseline value. Three levers can deliver $\Lambda_{\text{req}} = 3.035$:
+\begin{itemize}
+    \item \textbf{Increase Applied Field $|\mathbf{B}|$:} Raising $|\mathbf{B}|$ by $2.93\times$ to $233\text{ mT}$ achieves the target, but because coil Joule heating and inter-coil force both scale as $I^2 \propto |\mathbf{B}|^2$, this multiplies coil power and structural force by $2.93^2 = 8.6\times$ (to $\sim 12.5\text{ kW}$/coil and $\sim 5.9\text{ kN}$).
+    \item \textbf{Increase Magnet Volume $V$:} Tripling $m$ via a larger slug (e.g., increasing radius from $1.0\text{ mm}$ to $1.71\text{ mm}$ at $4\text{ mm}$ length, or extending length to $11.7\text{ mm}$) carries zero external power penalty, but is constrained by venous catheter diameter ($7$--$8\text{ Fr}$, $\approx 2.3$--$2.7\text{ mm}$ outer diameter) and rigid tip length hindering tight turns.
+    \item \textbf{Reduce Shaft Stiffness $k$:} Decreasing $k$ from $1.00$ to $0.33\text{ mN}\cdot\text{m/rad}$ using a more compliant distal polymer segment achieves the exact same $45^\circ$ deflection at the baseline $80\text{ mT}$ field with \emph{zero} added watts or mounting newtons, provided the shaft retains sufficient pushability to advance through the vasculature.
+\end{itemize}
+Thus, reducing distal shaft stiffness—paired with moderate field scaling—is by far the most power-efficient strategy for improving steering authority.
+
+\section{Milestone 3: Conduction and Force in the Coils}
+
+\subsection{Governing Equations, Current Trap, and Validation}
+Milestone 3 prices the magnetic field in terms of ohmic heating, conductor current density, thermal rise, and inter-coil mechanical force. From Ulaby Eqs.~(4.80), (4.92), and (5.41)~\cite{ulaby}:
+\begin{equation}
+    R = \frac{l}{\sigma_{\text{Cu}} A}, \qquad P = I^2 R, \qquad F' = \frac{\mu_0 I_1 I_2}{2\pi d},
+    \label{eq:m3_eqs}
+\end{equation}
+where $l = 2\pi a N = 340.9\text{ m}$ (computed) is the total copper length in one coil and $A = 162\text{ mm}^2$ is the specified per-turn conductor cross-section. A critical physical distinction governs $P = I^2 R$: while the magnetic field is set by the total ampere-turns $NI = 31{,}000\text{ A}\cdot\text{turns}$, each turn carries only the per-turn current $I = 200\text{ A}$ in series. Erroneously substituting $NI$ into $P = I^2 R$ inflates the dissipation by $N^2 = 155^2 = 24{,}025\times$ (yielding an unphysical $34.9\text{ MW}$ instead of $1.451\text{ kW}$). Inter-coil axial attraction is computed directly via Biot--Savart and the Lorentz integral by evaluating coil 1's field along coil 2's $720$ discretized segments.
+
+All six Milestone 3 \texttt{pytest} checks passed, including two textbook benchmarks:
+\begin{enumerate}
+    \item \textbf{Ulaby Exercise 4-14:} For $50\text{ m}$ of copper with a $2\text{ cm}$ radius, \texttt{wire\_resistance} computes $6.86\times 10^{-4}~\Omega$, matching the textbook answer of $6.9\times 10^{-4}~\Omega$~\cite{ulaby}.
+    \item \textbf{Historical Ampere Definition:} For two parallel wires carrying $1\text{ A}$ separated by $1\text{ m}$, \texttt{force\_per\_length\_parallel\_wires} computes $2.00\times 10^{-7}\text{ N/m}$, matching Eq.~(5.41) exactly.
+\end{enumerate}
+
+\subsection{Baseline Budget, Wire-Gauge Trade Study, and Cooling Requirements}
+Table~\ref{tab:m3_budget} summarizes the computed baseline coil metrics, and Fig.~\ref{fig:m3_thermal} displays the conductor cross-section trade study, current-density manufacturability limit, and quadratic $I^2$ attractive force scaling.
+
+\begin{table}[htbp]
+\centering
+\caption{Milestone 3 Baseline Navigation Coil Budget (Computed at $N=155$, $I=200\text{ A}$, $A=162\text{ mm}^2$)}
+\label{tab:m3_budget}
+\begin{tabular}{lc}
+\toprule
+\textbf{Coil Metric} & \textbf{Computed Value} \\
+\midrule
+Conductor length per coil ($l$) & $340.9\text{ m}$ \\
+Winding resistance per coil ($R$) & $36.28\text{ m}\Omega$ \\
+Joule dissipation per coil ($P$) & $1.451\text{ kW}$ ($2.90\text{ kW}$ pair) \\
+Conductor current density ($J = I/A$) & $1.23\text{ A/mm}^2$ \\
+Attractive force between coils ($F_z$) & $690.3\text{ N}$ \\
+Outer convective surface area ($A_{\text{conv}}$) & $1.394\text{ m}^2$ \\
+Lumped free-convection $\Delta T$ ($h=4\text{ W/(m}^2\cdot\text{K)}$) & $260\text{ K}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At baseline ($A = 162\text{ mm}^2$), the computed current density is $J = 1.23\text{ A/mm}^2$, well inside the literature $4\text{ A/mm}^2$ practical limit for actively cooled copper windings~\cite{handout}. Because $P = I^2 l / (\sigma_{\text{Cu}} A)$ scales inversely with conductor cross-section $A$, reducing wire area to the $4.0\text{ A/mm}^2$ manufacturability threshold ($A_{\min} = 50.0\text{ mm}^2$, equivalent circular radius $r_w = 3.99\text{ mm}$) drives computed dissipation up to $4.70\text{ kW}$ per coil. Conversely, lowering baseline per-coil dissipation to a $500\text{ W}$ budget at fixed $NI$ would require $A = 470\text{ mm}^2$, expanding the winding bundle cross-section to $27.0\text{ cm}\times 27.0\text{ cm}$—physically incompatible with a $350\text{ mm}$ coil radius around a patient's chest.
+
+\begin{figure*}[htbp]
+    \centering
+    \includegraphics[width=0.95\textwidth]{m3_coil_budget.png}
+    \caption{Milestone 3 computed output. Left: Joule dissipation per coil versus conductor cross-section/radius. Center: conductor current density compared against the $4\text{ A/mm}^2$ practical cooled-copper limit. Right: computed inter-coil attractive force ($690.3\text{ N}$ at baseline), confirming exact $I^2$ scaling predicted by Ulaby Eq.~(5.41).}
+    \label{fig:m3_thermal}
+\end{figure*}
+
+Modeling the winding bundle as a square-section torus (bundle side $\sqrt{NA} = 15.85\text{ cm}$, computed convective area $A_{\text{conv}} = 1.394\text{ m}^2$) under lumped free convection ($h = 4.0\text{ W/(m}^2\cdot\text{K)}$, literature still-air range $2$--$25\text{ W/(m}^2\cdot\text{K)}$~\cite{handout}) yields a computed steady-state temperature rise of $\Delta T = P/(hA_{\text{conv}}) = 260\text{ K}$. Although this lumped model omits thermal radiation, conduction into the support frame, and internal winding gradients, a $260\text{ K}$ rise far exceeds insulation and patient-safety limits, proving the baseline coil \emph{cannot run uncooled}. To cap coil heating at $\Delta T \le 40\text{ K}$ ($60^\circ\text{C}$ surface temperature in a $20^\circ\text{C}$ lab), the cooling system must supply an effective heat-transfer coefficient $h_{\text{req}} \ge 1451 / (1.394 \times 40) = 26.0\text{ W/(m}^2\cdot\text{K)}$ at baseline (achievable via forced air or cold-plate water cooling), rising to $h_{\text{req}} \ge 105\text{ W/(m}^2\cdot\text{K)}$ at $160\text{ mT}$ ($5.86\text{ kW}$/coil), which strictly mandates direct closed-loop liquid cooling through hollow copper conductors. Structurally, the gantry must rigidly resist $690.3\text{ N}$ of inward axial attraction at $80\text{ mT}$—and $2789\text{ N}$ ($\approx 284\text{ kgf}$) at $160\text{ mT}$—without deflecting enough to degrade the $0.0469\%$ Helmholtz field uniformity.
+
+\section{Milestone 4: Conduction in Tissue}
+
+\subsection{Finite-Volume Solver and Interface Boundary Conditions}
+Under the quasi-static conduction approximation, the electric potential $V(r, z)$ in the axisymmetric blood--myocardium domain obeys charge conservation (generalized Laplace's equation)~\cite{ulaby}:
+\begin{equation}
+    \nabla \cdot \left(\sigma \nabla V\right) = 0, \qquad \mathbf{J} = -\sigma \nabla V, \qquad p = \sigma |\mathbf{E}|^2.
+    \label{eq:laplace_conduction}
+\end{equation}
+In \texttt{emlab/conduction.py}, the cylindrical domain ($r \in [0, 40]\text{ mm}$, $z \in [-40, +40]\text{ mm}$) is discretized into annular rings of volume $\Delta \mathcal{V} = 2\pi r h^2$, with myocardium ($\sigma_{\text{myo}} = 0.54\text{ S/m}$, literature) filling $z < 0$ and blood ($\sigma_{\text{blood}} = 0.70\text{ S/m}$, literature) filling $z > 0$. Cells inside the spherical tip ($d \le a_e$) are held at $V_0 = 25.0\text{ V}$ while cells at or beyond $R_{\text{out}} = 40\text{ mm}$ are grounded ($V = 0\text{ V}$).
+
+Across any interior cell face separating conductivities $\sigma_a$ and $\sigma_b$, the two half-cells act as resistors in series. Using the \emph{harmonic mean} conductivity,
+\begin{equation}
+    \sigma_{\text{face}} = \frac{2\sigma_a\sigma_b}{\sigma_a + \sigma_b},
+    \label{eq:harmonic}
+\end{equation}
+enforces continuity of the normal current density $J_{n1} = J_{n2}$ across the abrupt blood--myocardium interface (Ulaby Section~4-8)~\cite{ulaby}. Total dissipated power $P = \sum G_{\text{face}}(\Delta V)^2$ is accumulated directly from face conductances to satisfy Joule's law (Eq.~4.90) identically without staircase surface-flux integration errors, giving electrode current $I = P / V_0$ and impedance $Z = V_0 / I$ (equivalent to Ulaby Eq.~4.81).
+
+\subsection{Grid Refinement Study and Harmonic vs. Arithmetic Mean}
+When the spherical electrode is centered directly on the tissue plane ($z = 0$, hemisphere contact), symmetry forces electric field lines to run purely radially within both half-spaces so that $V(R) = A/R + B$ satisfies~\eqref{eq:laplace_conduction} everywhere simultaneously. The blood and myocardium hemispheres act as two concentric spherical resistors in parallel, yielding the closed-form analytical resistance~\cite{handout}:
+\begin{equation}
+    R_{\text{exact}} = \frac{\frac{1}{a_e} - \frac{1}{R_{\text{out}}}}{2\pi(\sigma_{\text{myo}} + \sigma_{\text{blood}})} = 60.97~\Omega.
+    \label{eq:analytic_r}
+\end{equation}
+All Milestone 4 \texttt{pytest} acceptance tests passed. Table~\ref{tab:m4_grid} presents the computed grid-refinement study across $6$, $12$, and $24$ cells per tip radius.
+
+\begin{table}[htbp]
+\centering
+\caption{Milestone 4 Grid Refinement Study at Hemisphere Contact ($R_{\text{exact}} = 60.97~\Omega$, Analytical)}
+\label{tab:m4_grid}
+\begin{tabular}{cccc}
+\toprule
+\textbf{Cells / Tip Radius} & \textbf{Cell Size $h$ (mm)} & \textbf{Computed $Z$ ($\Omega$)} & \textbf{Error (\%)} \\
+\midrule
+6  & 0.3333 & 65.52 & 7.46 \\
+12 & 0.1667 & 63.35 & 3.91 \\
+24 & 0.0833 & 62.09 & 1.84 \\
+\midrule
+\multicolumn{2}{l}{Richardson Extrapolation ($2Z_{24} - Z_{12}$)} & 60.83 & 0.24 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As the grid spacing $h$ halves from $0.3333\text{ mm}$ to $0.1667\text{ mm}$ and $0.0833\text{ mm}$, the computed relative impedance error halves cleanly from $7.46\%$ to $3.91\%$ and $1.84\%$. This confirms first-order $\mathcal{O}(h)$ convergence dominated by the rectangular staircase representation of the curved spherical electrode on a Cartesian $(r,z)$ mesh. Applying first-order Richardson extrapolation ($Z_{\text{extrap}} = 2Z_{24} - Z_{12} = 60.83~\Omega$) reduces the computed residual error to $0.24\%$. At hemisphere contact, the computed fraction of total RF power entering myocardium is $43.5\%$, matching the closed-form theoretical conductivity ratio $\sigma_{\text{myo}}/(\sigma_{\text{myo}}+\sigma_{\text{blood}}) = 0.54/1.24 = 43.55\%$ well within $1\%$. Because Milestone 5 sweeps run at the baseline resolution of $12$ cells per tip radius, a numerical discretization error bar of $\mathbf{\pm 3.91\%}$ is carried forward into all Milestone 5 system calculations and design recommendations.
+
+Replacing the harmonic mean~\eqref{eq:harmonic} with the arithmetic mean $\sigma_{\text{arith}} = \frac{1}{2}(\sigma_a + \sigma_b)$ was tested across the full Milestone 4 script. At hemisphere contact ($z = 0$), the computed impedances ($65.52$, $63.35$, and $62.09~\Omega$) and myocardial power split ($43.5\%$) remained identical because the radial field lines lie strictly parallel to the $z = 0$ plane ($E_z = 0$), meaning zero normal current crosses the interface faces where $\sigma_a \neq \sigma_b$. For non-hemispherical depths where normal current does cross $z = 0$, the contrast between blood and myocardium is modest ($\sigma_{\text{arith}} = 0.620\text{ S/m}$ versus $\sigma_{\text{harm}} = 0.6097\text{ S/m}$, only a $1.69\%$ increase on a single row of axial faces), so the rounded depth-sweep summary ($59 \to 68~\Omega$, $20 \to 75\%$, $232 \to 581\text{ mm}^3$) showed negligible global shift. Nevertheless, retaining the harmonic mean is physically essential whenever higher conductivity contrasts occur (such as tissue-to-fat or air boundaries), where arithmetic averaging violates $J_{n1} = J_{n2}$ and systematically overestimates normal flux.
+
+\subsection{Impedance Rise, Power Split, and Lesion Growth}
+Fig.~\ref{fig:m4_conduction} illustrates the computed power density field and the sweep of contact depth from $0\text{ mm}$ (electrode resting in blood, barely touching the endocardium) to $4.0\text{ mm}$ (fully buried in myocardium). Across this sweep, the computed electrode impedance rises monotonically from $59~\Omega$ to $68~\Omega$. Physically, this rise occurs directly because myocardium is a poorer electrical conductor ($\sigma_{\text{myo}} = 0.54\text{ S/m}$) than whole blood ($\sigma_{\text{blood}} = 0.70\text{ S/m}$): as the tip embeds deeper into the wall, low-resistance blood pathways immediately adjacent to the high-field electrode surface are replaced by higher-resistance muscle tissue, lowering total current $I$ for fixed $V_0$ and raising $Z = V_0/I$. In clinical electrophysiology, observing this characteristic impedance rise on the RF generator display serves as real-time confirmation of tissue contact~\cite{handout}.
+
+Simultaneously, the computed share of RF power deposited in myocardium climbs from $20\%$ (at $0\text{ mm}$ depth, where $80\%$ of the energy is wasted heating blood) to $75\%$ when fully buried, and the computed iso-power lesion volume ($p > 1.2\text{ MW/m}^3$ in $z < 0$) expands $2.5\times$ from $232\text{ mm}^3$ to $581\text{ mm}^3$. Even modest improvements in seating depth produce substantial gains in delivered myocardial dose.
+
+\begin{figure*}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{m4_tissue.png}
+    \caption{Milestone 4 computed output. Top-left: $\log_{10}$ power density ($\text{W/m}^3$) at hemisphere contact ($z=0$ interface). Top-right: electrode impedance rising from $59~\Omega$ to $68~\Omega$ as the tip seats into lower-conductivity myocardium. Bottom-left: fraction of total RF power reaching myocardium ($20\%$ to $75\%$). Bottom-right: iso-power lesion volume expanding from $232\text{ mm}^3$ to $581\text{ mm}^3$ across the $0$--$4\text{ mm}$ seating range.}
+    \label{fig:m4_conduction}
+\end{figure*}
+
+\section{Milestone 5: End-to-End System Integration}
+
+\subsection{Coupled Pipeline Results}
+Milestone 5 connects all four links into a single sweep over commanded tip angles $\theta_{\text{cmd}} \in \{15^\circ, 30^\circ, 45^\circ, 60^\circ, 75^\circ\}$ at coil field strengths of $40$, $80$, and $160\text{ mT}$. For each $(\mathbf{B}, \theta_{\text{cmd}})$ pair, Milestone 2 computes the angular undershoot $\Delta\theta = \theta_{\text{cmd}} - \theta$, which maps into wall seating depth via the starter kit's geometric coupling assumption~\cite{handout}:
+\begin{equation}
+    \text{depth} = \text{clip}\!\left[s\cos\Delta\theta - a_e(1 - \cos\Delta\theta),\; 0,\; 2a_e\right],
+    \label{eq:seating}
+\end{equation}
+with insertion stroke $s = 1.66\text{ mm}$. That seating depth then drives the Milestone 4 finite-volume solver (at baseline $12$ cells/radius resolution, carrying the $\pm 3.91\%$ discretization error bar) to yield electrode impedance, myocardial power share, and iso-power lesion volume, while Milestone 3 computes the required coil current, dissipation, and attractive force. Table~\ref{tab:m5_sweep} and Fig.~\ref{fig:m5_system} present the complete computed system integration dataset, and Table~\ref{tab:m5_costs} lists the associated per-coil and pair operating costs.
+
+\begin{table}[htbp]
+\centering
+\caption{Milestone 5 End-to-End Computed Sweep Across Applied Coil Fields (Baseline 12-Cell Grid; $\pm 3.91\%$ Discretization Error Bar)}
+\label{tab:m5_sweep}
+\begin{tabular}{cccccc}
+\toprule
+$\theta_{\text{cmd}}$ & $\Delta\theta$ & \textbf{Depth} & \textbf{Impedance} & \textbf{Tissue} & \textbf{Lesion Vol.} \\
+\textbf{(deg)} & \textbf{(deg)} & \textbf{(mm)} & \textbf{($\Omega$)} & \textbf{(\%)} & \textbf{(mm$^3$)} \\
+\midrule
+\multicolumn{6}{l}{\textit{Applied Field $|\mathbf{B}| = 40\text{ mT}$ ($I = 100.5\text{ A}$, $P = 0.37\text{ kW}$/coil, $F = 174\text{ N}$)}} \\
+15 & 9.9  & 1.61 & 62.1 & 38.4 & 368.7 \\
+30 & 19.9 & 1.44 & 61.7 & 36.2 & 353.7 \\
+45 & 30.1 & 1.17 & 61.6 & 33.1 & 327.6 \\
+60 & 40.6 & 0.78 & 60.4 & 28.5 & 296.8 \\
+75 & 51.6 & 0.27 & 59.5 & 23.2 & 257.0 \\
+\midrule
+\multicolumn{6}{l}{\textit{Applied Field $|\mathbf{B}| = 80\text{ mT}$ ($I = 201.0\text{ A}$, $P = 1.47\text{ kW}$/coil, $F = 697\text{ N}$)}} \\
+15 & 7.4  & 1.63 & 61.9 & 38.6 & 371.2 \\
+30 & 14.8 & 1.54 & 61.7 & 37.9 & 366.3 \\
+45 & 22.3 & 1.39 & 61.7 & 35.9 & 350.5 \\
+60 & 30.1 & 1.17 & 61.6 & 33.1 & 327.6 \\
+75 & 38.2 & 0.88 & 60.5 & 29.9 & 310.5 \\
+\midrule
+\multicolumn{6}{l}{\textit{Applied Field $|\mathbf{B}| = 160\text{ mT}$ ($I = 402.0\text{ A}$, $P = 5.86\text{ kW}$/coil, $F = 2789\text{ N}$)}} \\
+15 & 4.9  & 1.65 & 62.1 & 38.9 & 371.2 \\
+30 & 9.8  & 1.61 & 62.1 & 38.4 & 368.7 \\
+45 & 14.7 & 1.54 & 61.8 & 37.9 & 365.3 \\
+60 & 19.7 & 1.44 & 61.7 & 36.2 & 353.7 \\
+75 & 24.9 & 1.32 & 61.4 & 34.8 & 343.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Milestone 5 Computed Coil Resource Costs vs. Worst-Case Lesion Volume at $\theta_{\text{cmd}} = 75^\circ$}
+\label{tab:m5_costs}
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Field} & \textbf{$I$} & \textbf{$J$} & \textbf{Power/Coil} & \textbf{Force} & \textbf{Worst Lesion} \\
+\textbf{(mT)} & \textbf{(A)} & \textbf{(A/mm$^2$)} & \textbf{(kW)} & \textbf{(N)} & \textbf{(mm$^3$, $\pm 3.91\%$)} \\
+\midrule
+40  & 100.5 & 0.62 & 0.37 & 174  & $257.0 \pm 10.0$ \\
+80  & 201.0 & 1.24 & 1.47 & 697  & $310.5 \pm 12.1$ \\
+160 & 402.0 & 2.48 & 5.86 & 2789 & $343.1 \pm 13.4$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{System-Level Physical Interpretation}
+At shallow commanded angles ($15^\circ$), all three field strengths keep angular error under $10^\circ$, seating the tip to $1.61$--$1.65\text{ mm}$ and delivering nearly identical computed lesions of $368.7$--$371.2\text{ mm}^3$. As the target site demands steeper articulation ($60^\circ$--$75^\circ$), however, magnetostatic steering authority dictates clinical dose. At $40\text{ mT}$, the angular error swells to $51.6^\circ$ at $\theta_{\text{cmd}} = 75^\circ$, collapsing seating depth to just $0.27\text{ mm}$; myocardial power share drops to $23.2\%$ and computed lesion volume degrades by $30.3\%$ down to $257.0 \pm 10.0\text{ mm}^3$. Raising the field to $80\text{ mT}$ preserves $0.88\text{ mm}$ of seating at $75^\circ$ ($310.5 \pm 12.1\text{ mm}^3$), while $160\text{ mT}$ maintains $1.32\text{ mm}$ of seating and restricts lesion loss across the entire sweep to just $7.6\%$ ($371.2 \to 343.1 \pm 13.4\text{ mm}^3$). Crucially, doubling the field from $80$ to $160\text{ mT}$ yields an extra $+32.6\text{ mm}^3$ of worst-case lesion volume ($+10.5\%$), but quadruples both electrical dissipation ($1.47 \to 5.86\text{ kW}$/coil) and attractive force ($697 \to 2789\text{ N}$)—highlighting the steep $B^2$ cost of buying dose purely through external magnet power.
+
+\begin{figure*}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{m5_system.png}
+    \caption{Milestone 5 computed system integration. Left: catheter tip seating depth versus commanded angle across $40$, $80$, and $160\text{ mT}$ coil fields. Right: resulting iso-power myocardial lesion volume, showing severe dose degradation at $40\text{ mT}$ versus robust preservation above $343\text{ mm}^3$ at $160\text{ mT}$.}
+    \label{fig:m5_system}
+\end{figure*}
+
+\section{Limitations of the Model}
+Honest engineering interpretation requires delineating the boundaries of the simulated physics. Five core limitations restrict the predictive scope of this model:
+
+\begin{enumerate}
+    \item \textbf{Static Conduction Approximation at $500\text{ kHz}$:} The Milestone 4 solver neglects displacement current ($\partial\mathbf{D}/\partial t$) and inductive effects, treating RF ablation as a DC conduction problem ($\nabla\cdot(\sigma\nabla V)=0$). At the clinical RF operating frequency $f = 500\text{ kHz}$ ($\omega = 2\pi f = 3.142\times 10^6\text{ rad/s}$), literature dielectric measurements~\cite{gabriel} give relative permittivities of $\epsilon_{r,\text{myo}} \approx 3260$ for myocardium and $\epsilon_{r,\text{blood}} \approx 4190$ for whole blood. Evaluating $\omega\epsilon = \omega\epsilon_0\epsilon_r$ yields $\omega\epsilon_{\text{myo}} \approx 0.091\text{ S/m}$ versus $\sigma_{\text{myo}} = 0.54\text{ S/m}$ ($\sigma/\omega\epsilon \approx 6.0$) and $\omega\epsilon_{\text{blood}} \approx 0.117\text{ S/m}$ versus $\sigma_{\text{blood}} = 0.70\text{ S/m}$ ($\sigma/\omega\epsilon \approx 6.0$). Because conduction current dominates displacement current by roughly $6:1$, neglecting $\omega\epsilon$ alters complex admittivity magnitude $|\sigma + j\omega\epsilon| = \sigma\sqrt{1 + (\omega\epsilon/\sigma)^2}$ by only $\approx 1.4\%$. Furthermore, the electromagnetic wavelength in tissue at $500\text{ kHz}$ ($\lambda \approx 9$--$10\text{ m}$) exceeds the $40\text{ mm}$ computational domain by more than two orders of magnitude ($R_{\text{out}} \ll \lambda$), confirming that the quasi-static approximation is quantitatively defensible for resistive heating estimates, though it ignores small reactive phase shifts.
+
+    \item \textbf{Iso-Power Contour as a Lesion Proxy:} The reported ``lesion volume'' is strictly the volume of myocardial cells where computed Joule power density exceeds $p_{\text{th}} = 1.2\text{ MW/m}^3$. It is \emph{not} a thermal-damage prediction. True myocardial necrosis occurs when tissue exceeds $\approx 50^\circ\text{C}$ for sustained duration and must be predicted by coupling~\eqref{eq:laplace_conduction} to Pennes' bioheat equation—incorporating thermal conduction, convective blood cooling at the endocardial surface, microvascular perfusion, and an Arrhenius thermal-dose integral over ablation time.
+
+    \item \textbf{Nominal, Isotropic, Static Tissue Conductivities:} The model fixes $\sigma_{\text{myo}} = 0.54\text{ S/m}$ and $\sigma_{\text{blood}} = 0.70\text{ S/m}$ from nominal literature values~\cite{handout}. Real cardiac muscle is structurally fibrous and electrically anisotropic (longitudinal conductivity differs substantially from transverse conductivity), varies across patients and scar regions, and rises dynamically by roughly $1.5$--$2\%/^\circ\text{C}$ during RF heating as ionic mobility increases—creating a nonlinear electro-thermal feedback loop absent from this static solver.
+
+    \item \textbf{Geometric Seating-Depth Assumption:} Equation~\eqref{eq:seating} maps angular error directly to insertion depth via rigid-body trigonometry ($s\cos\Delta\theta - a_e(1-\cos\Delta\theta)$)~\cite{handout}. This purely geometric model ignores tissue viscoelastic compliance, axial catheter buckling, tangential tip sliding along a slippery endocardial wall, and cyclical cardiac wall motion ($60$--$100\text{ bpm}$). A physically faithful coupling requires a finite-element contact-force model relating normal contact force (typically $10$--$20\text{ g}$ clinically) to local myocardial indentation.
+
+    \item \textbf{Single-Filament Coil Approximation:} Milestones 1 and 3 collapse each $155$-turn winding into an infinitesimally thin circular filament carrying $NI$. In reality, the baseline winding occupies a finite $15.85\text{ cm}\times 15.85\text{ cm}$ cross-section—nearly half of the $350\text{ mm}$ coil radius. Distributed multi-layer turns alter the near-field magnetic gradient close to the conductors, introduce packing-factor copper fill losses, slightly shift the optimal Helmholtz spacing, and govern the finite self-inductance that dictates power-supply voltage limits when slewing the field dynamically.
+\end{enumerate}
+
+\begin{thebibliography}{9}
+\bibitem{handout}
+S.~R. Joy, ``Course Project: Magnetically Steered Cardiac Ablation,'' \emph{ECGR 3120: Electromagnetic Fields and Waves}, University of North Carolina at Charlotte, Fall 2026.
+
+\bibitem{ulaby}
+F.~T. Ulaby and U.~Ravaioli, \emph{Fundamentals of Applied Electromagnetics}, 8th ed. Hoboken, NJ, USA: Pearson, 2020.
+
+\bibitem{gabriel}
+S.~Gabriel, R.~W. Lau, and C.~Gabriel, ``The dielectric properties of biological tissues: III. Parametric models for the dielectric spectrum of tissues,'' \emph{Phys. Med. Biol.}, vol.~41, no.~11, pp.~2271--2293, Nov. 1996.
+\end{thebibliography}
+
+% ===========================================================================
+%  DELIVERABLE 3: DEDICATED ONE-PAGE DESIGN RECOMMENDATION
+% ===========================================================================
+\clearpage
+\section*{Design Recommendation: Navigation Coil Specification}
+\addcontentsline{toc}{section}{Design Recommendation}
+
+\subsection*{Executive Decision}
+To guarantee reliable transmural lesion formation across the full clinical steering envelope out to $\theta_{\text{cmd}} = 75^\circ$, we establish a target minimum iso-power lesion floor of $\mathbf{325\text{ mm}^3}$ ($\ge 87\%$ of the peak $371.2\text{ mm}^3$ shallow-angle lesion). Carrying the $\mathbf{\pm 3.91\%}$ baseline-grid discretization error bar from the Milestone 4 refinement study, we recommend operating the $350\text{ mm}$ Helmholtz navigation pair at an applied working-volume field of $\mathbf{160\text{ mT}}$ with active closed-loop liquid cooling and a structural gantry rated for $\ge 5.6\text{ kN}$ (safety factor $2.0$ on the computed $2789\text{ N}$ attractive load).
+
+\subsection*{Quantitative Justification and Error-Bar Margin}
+Comparing the three simulated operating points at the worst-case commanded tip angle ($\theta_{\text{cmd}} = 75^\circ$) demonstrates why lower fields fail the $325\text{ mm}^3$ requirement once numerical uncertainty is accounted for:
+\begin{itemize}
+    \item \textbf{$40\text{ mT}$ (Rejected):} Computes a worst-case lesion of $257.0 \pm 10.0\text{ mm}^3$ ($[247.0,\; 267.0]\text{ mm}^3$) at $0.27\text{ mm}$ seating depth. With $76.8\%$ of RF energy lost into blood, this design risks incomplete electrical isolation and repeat ablation.
+    \item \textbf{$80\text{ mT}$ (Marginal / Below Target):} Computes a worst-case lesion of $310.5 \pm 12.1\text{ mm}^3$ ($[298.4,\; 322.6]\text{ mm}^3$) at $0.88\text{ mm}$ seating depth. Even its upper uncertainty bound falls short of the $325\text{ mm}^3$ target, and its lower bound dips below $300\text{ mm}^3$.
+    \item \textbf{$160\text{ mT}$ (Recommended):} Computes a worst-case lesion of $\mathbf{343.1 \pm 13.4\text{ mm}^3}$ ($[329.7,\; 356.5]\text{ mm}^3$) at $1.32\text{ mm}$ seating depth and $34.8\%$ myocardial power share. Even at the lower bound of the $\pm 3.91\%$ Milestone 4 grid error bar ($329.7\text{ mm}^3$), the system clears the $325\text{ mm}^3$ minimum lesion requirement across every commanded angle from $15^\circ$ to $75^\circ$.
+\end{itemize}
+
+\subsection*{Power, Cooling, and Structural Cost Summary}
+Table~\ref{tab:rec_summary} consolidates the final recommended operating envelope and engineering costs for the $160\text{ mT}$ coil pair ($a = d = 350\text{ mm}$, $N = 155$ turns, $A = 162\text{ mm}^2$ copper conductor).
+
+\begin{table}[htbp]
+\centering
+\caption{Recommended $160\text{ mT}$ System Specification and Costs (Computed)}
+\label{tab:rec_summary}
+\begin{tabular}{lc}
+\toprule
+\textbf{System Parameter} & \textbf{Recommended Value} \\
+\midrule
+Center magnetic flux density ($|\mathbf{B}|$) & $160\text{ mT}$ \\
+Working-volume uniformity ($\pm 50\text{ mm}$ cube) & $0.249\%$ ($0.0469\%$ on-axis) \\
+Worst-case tip deflection ($\theta_{\text{cmd}} = 75^\circ$) & $50.1^\circ$ ($\Delta\theta = 24.9^\circ$) \\
+Worst-case seating depth & $1.32\text{ mm}$ \\
+Worst-case electrode impedance ($\pm 3.91\%$) & $61.4 \pm 2.4~\Omega$ \\
+Worst-case lesion volume ($\pm 3.91\%$) & $343.1 \pm 13.4\text{ mm}^3$ \\
+\midrule
+Required per-turn current ($I$) & $402.0\text{ A}$ ($62{,}310\text{ A}\cdot\text{turns}$) \\
+Conductor current density ($J$) & $2.48\text{ A/mm}^2$ ($< 4\text{ A/mm}^2$ limit) \\
+Joule dissipation per coil & $5.86\text{ kW}$ \\
+Total system coil dissipation (pair) & $11.72\text{ kW}$ \\
+Inter-coil attractive mounting force ($F_z$) & $2789\text{ N}$ \\
+Minimum convective cooling ($h$ for $\Delta T \le 40\text{ K}$) & $\ge 105\text{ W/(m}^2\cdot\text{K)}$ (liquid) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection*{Implementation Feasibility and Future Optimization}
+Although $160\text{ mT}$ raises total pair dissipation to $11.72\text{ kW}$ and inter-coil attraction to $2789\text{ N}$, the conductor current density remains $2.48\text{ A/mm}^2$—comfortably below the $4\text{ A/mm}^2$ practical threshold for actively cooled copper. Two engineering subsystems are mandatory for safe clinical deployment:
+\begin{enumerate}
+    \item \textbf{Closed-Loop Liquid Cooling:} Because lumped free convection fails even at $80\text{ mT}$ ($\Delta T = 260\text{ K}$), the $160\text{ mT}$ winding requires chilled water circulated directly through hollow square copper tubing ($h \gg 105\text{ W/(m}^2\cdot\text{K)}$) to hold exterior coil housings near room temperature next to the patient.
+    \item \textbf{Rigid Non-Magnetic Gantry:} The $2789\text{ N}$ inward attraction requires a stiff aluminum or composite structural yoke sized with a $2\times$ mechanical safety factor ($5.6\text{ kN}$) so axial frame deflection stays under $0.5\text{ mm}$, preserving the $0.0469\%$ Helmholtz field plateau.
+\end{enumerate}
+
+Finally, if hospital power-supply or chiller capacity caps coil dissipation near $3\text{ kW}$ total, our Milestone 2 scaling law ($\Lambda = m|\mathbf{B}|/k$) identifies a direct co-design path: halving the distal catheter shaft stiffness from $1.00$ to $0.50\text{ mN}\cdot\text{m/rad}$ reproduces the exact $160\text{ mT}$ steering authority and $343.1 \pm 13.4\text{ mm}^3$ worst-case lesion while operating the coils at just $\mathbf{80\text{ mT}}$—cutting power consumption by $75\%$ (to $1.47\text{ kW}$ per coil, $2.94\text{ kW}$ total) and reducing mounting force by $75\%$ (to $697\text{ N}$). Until a lower-stiffness catheter is mechanically qualified for vascular pushability, however, the $160\text{ mT}$ liquid-cooled Helmholtz design provides the only tested configuration that guarantees lesion margin across the full $75^\circ$ angular sweep.
+
+\end{document}
